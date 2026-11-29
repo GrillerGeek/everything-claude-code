@@ -69,13 +69,15 @@ let failed = 0;
 if (
   test('install-global-git-hooks.sh handles quoted hook paths without shell injection', () => {
     const homeDir = createTempDir('codex-hooks-home-');
-    const weirdHooksDir = path.join(homeDir, 'git-hooks "quoted"');
+    const quotedName = process.platform === 'win32' ? "git-hooks 'quoted'" : 'git-hooks "quoted"';
+    const weirdHooksDir = path.join(homeDir, quotedName);
 
     try {
-      const result = runBash(installScript, [], {
-        HOME: homeDir,
-        ECC_GLOBAL_HOOKS_DIR: weirdHooksDir,
-      });
+      const result = runBash(installScript, [], makeHermeticCodexEnv(
+        homeDir,
+        path.join(homeDir, '.codex'),
+        { ECC_GLOBAL_HOOKS_DIR: weirdHooksDir }
+      ));
 
       assert.strictEqual(result.status, 0, result.stderr || result.stdout);
       assert.ok(fs.existsSync(path.join(weirdHooksDir, 'pre-commit')));

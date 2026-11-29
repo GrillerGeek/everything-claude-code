@@ -12,7 +12,7 @@ const discoveryPath = process.platform === 'win32'
   ? 'C:/Program Files/Git/usr/bin;C:/Program Files/Git/bin;C:/Windows/System32'
   : '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
 const temporaryRoot = fs.realpathSync(os.tmpdir());
-const quote = value => `'${value.replace(/'/g, `'\''`)}'`;
+const quote = value => `'${value.replace(/'/g, "'\"'\"'")}'`;
 
 function fixture(options = {}) {
   const root = fs.mkdtempSync(path.join(temporaryRoot, 'ecc-sanity-fixture-'));
