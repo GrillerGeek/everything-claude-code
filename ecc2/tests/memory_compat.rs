@@ -73,13 +73,19 @@ async fn tokio_async_fd_owns_valid_socket_until_deregistered() -> Result<()> {
     // duplicated, or replaced while registered; into_inner deregisters first.
     let registered = unsafe { AsyncFd::register(socket)? };
     peer.write_all(b"ok")?;
-    let mut guard =
-        tokio::time::timeout(std::time::Duration::from_secs(5), registered.readable()).await??;
     let mut bytes = [0; 2];
-    let size = guard.try_io(|inner| inner.get_ref().read(&mut bytes))??;
+    let size = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mut guard = registered.readable().await?;
+            match guard.try_io(|inner| inner.get_ref().read(&mut bytes)) {
+                Ok(result) => break result,
+                Err(_would_block) => continue,
+            }
+        }
+    })
+    .await??;
     assert_eq!(size, 2);
     assert_eq!(&bytes, b"ok");
-    drop(guard);
     drop(registered.into_inner());
     Ok(())
 }
