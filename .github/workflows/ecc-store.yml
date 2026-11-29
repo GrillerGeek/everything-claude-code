@@ -46,3 +46,10 @@ jobs:
           # Running the full suite would include daemon/session process fixtures.
           run_cargo test --manifest-path ecc2/Cargo.toml --locked --bin ecc-tui \
             session::store::tests:: -- --test-threads=1
+          # Synthetic dependency fixtures only, including a valid owned Unix FD.
+          run_cargo test --manifest-path ecc2/Cargo.toml --locked --test memory_compat
+          # Pure TestBackend/Buffer fixtures; never initialize the real terminal.
+          run_cargo test --manifest-path ecc2/Cargo.toml --locked --bin ecc-tui \
+            tui::dashboard::tests:: -- --test-threads=1
+          run_cargo test --manifest-path ecc2/Cargo.toml --locked --bin ecc-tui \
+            tui::widgets::tests:: -- --test-threads=1
