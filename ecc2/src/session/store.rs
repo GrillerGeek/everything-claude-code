@@ -12,6 +12,26 @@ pub struct StateStore {
     conn: Connection,
 }
 
+fn sql_integer(value: u64) -> Result<i64> {
+    i64::try_from(value).context("Unsigned value exceeds SQLite INTEGER range")
+}
+
+fn unsigned_integer(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+fn optional_unsigned_integer(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| {
+            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+        })
+        .transpose()
+}
+
 impl StateStore {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -206,10 +226,10 @@ impl StateStore {
         self.conn.execute(
             "UPDATE sessions SET tokens_used = ?1, tool_calls = ?2, files_changed = ?3, duration_secs = ?4, cost_usd = ?5, updated_at = ?6 WHERE id = ?7",
             rusqlite::params![
-                metrics.tokens_used,
-                metrics.tool_calls,
+                sql_integer(metrics.tokens_used)?,
+                sql_integer(metrics.tool_calls)?,
                 metrics.files_changed,
-                metrics.duration_secs,
+                sql_integer(metrics.duration_secs)?,
                 metrics.cost_usd,
                 chrono::Utc::now().to_rfc3339(),
                 session_id,
@@ -263,10 +283,10 @@ impl StateStore {
                         .unwrap_or_default()
                         .with_timezone(&chrono::Utc),
                     metrics: SessionMetrics {
-                        tokens_used: row.get(8)?,
-                        tool_calls: row.get(9)?,
+                        tokens_used: unsigned_integer(row, 8)?,
+                        tool_calls: unsigned_integer(row, 9)?,
                         files_changed: row.get(10)?,
-                        duration_secs: row.get(11)?,
+                        duration_secs: unsigned_integer(row, 11)?,
                         cost_usd: row.get(12)?,
                     },
                 })
@@ -377,7 +397,7 @@ impl StateStore {
                 tool_name,
                 input_summary,
                 output_summary,
-                duration_ms,
+                sql_integer(duration_ms)?,
                 risk_score,
                 timestamp,
             ],
@@ -402,12 +422,14 @@ impl StateStore {
         page_size: u64,
     ) -> Result<ToolLogPage> {
         let page = page.max(1);
-        let offset = (page - 1) * page_size;
+        let offset = (page - 1)
+            .checked_mul(page_size)
+            .context("Tool log page offset exceeds unsigned integer range")?;
 
         let total: u64 = self.conn.query_row(
             "SELECT COUNT(*) FROM tool_log WHERE session_id = ?1",
             rusqlite::params![session_id],
-            |row| row.get(0),
+            |row| unsigned_integer(row, 0),
         )?;
 
         let mut stmt = self.conn.prepare(
@@ -419,18 +441,21 @@ impl StateStore {
         )?;
 
         let entries = stmt
-            .query_map(rusqlite::params![session_id, page_size, offset], |row| {
-                Ok(ToolLogEntry {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    tool_name: row.get(2)?,
-                    input_summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    output_summary: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    duration_ms: row.get::<_, Option<u64>>(5)?.unwrap_or_default(),
-                    risk_score: row.get::<_, Option<f64>>(6)?.unwrap_or_default(),
-                    timestamp: row.get(7)?,
-                })
-            })?
+            .query_map(
+                rusqlite::params![session_id, sql_integer(page_size)?, sql_integer(offset)?],
+                |row| {
+                    Ok(ToolLogEntry {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        tool_name: row.get(2)?,
+                        input_summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        output_summary: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        duration_ms: optional_unsigned_integer(row, 5)?.unwrap_or_default(),
+                        risk_score: row.get::<_, Option<f64>>(6)?.unwrap_or_default(),
+                        timestamp: row.get(7)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(ToolLogPage {
@@ -529,6 +554,12 @@ mod tests {
             );
             ",
         )?;
+        let created_at = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO sessions (id, task, agent_type, state, created_at, updated_at)
+             VALUES ('legacy', 'existing task', 'custom', 'pending', ?1, ?1)",
+            [&created_at],
+        )?;
         drop(conn);
 
         let db = StateStore::open(&db_path)?;
@@ -538,6 +569,131 @@ mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         assert!(column_names.iter().any(|column| column == "pid"));
+        drop(stmt);
+        let session = db
+            .get_session("legacy")?
+            .expect("legacy row survives migration");
+        assert_eq!(session.task, "existing task");
+        assert_eq!(session.pid, None);
+        drop(db);
+
+        let reopened = StateStore::open(&db_path)?;
+        assert_eq!(reopened.list_sessions()?.len(), 1);
+        let pid_columns: u32 = reopened.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'pid'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(pid_columns, 1, "reopening must not repeat the migration");
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_meets_bundled_security_floor() -> Result<()> {
+        let tempdir = TestDir::new("store-sqlite-floor")?;
+        let db = StateStore::open(&tempdir.path().join("state.db"))?;
+        let version: String = db
+            .conn
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
+        assert!(
+            rusqlite::version_number() >= 3_054_000,
+            "bundled SQLite must be at least 3.54.0, got {version}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_updates_preserve_metrics_and_parameterized_task() -> Result<()> {
+        let tempdir = TestDir::new("store-session-roundtrip")?;
+        let db = StateStore::open(&tempdir.path().join("state.db"))?;
+        let mut session = build_session("roundtrip", SessionState::Pending);
+        session.task = "quoted ' task; SELECT 1".to_string();
+        db.insert_session(&session)?;
+        db.update_state_and_pid("roundtrip", &SessionState::Running, Some(123))?;
+        db.update_metrics(
+            "roundtrip",
+            &SessionMetrics {
+                tokens_used: 120,
+                tool_calls: 4,
+                files_changed: 2,
+                duration_secs: 60,
+                cost_usd: 0.125,
+            },
+        )?;
+        db.increment_tool_calls("roundtrip")?;
+        let loaded = db.get_session("roundtrip")?.expect("session persisted");
+        assert_eq!(loaded.task, session.task);
+        assert_eq!(loaded.pid, Some(123));
+        assert_eq!(loaded.state, SessionState::Running);
+        assert_eq!(loaded.metrics.tokens_used, 120);
+        assert_eq!(loaded.metrics.tool_calls, 5);
+        assert_eq!(loaded.metrics.files_changed, 2);
+        assert_eq!(loaded.metrics.duration_secs, 60);
+        assert_eq!(loaded.metrics.cost_usd, 0.125);
+        db.update_pid("roundtrip", None)?;
+        assert_eq!(db.get_latest_session()?.unwrap().pid, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_preserves_foreign_key_constraints_and_tool_logs() -> Result<()> {
+        let tempdir = TestDir::new("store-reopen-foreign-keys")?;
+        let path = tempdir.path().join("state.db");
+        let db = StateStore::open(&path)?;
+        db.insert_session(&build_session("parent", SessionState::Pending))?;
+        db.insert_tool_log(
+            "parent",
+            "test",
+            "input",
+            "output",
+            1,
+            0.0,
+            &Utc::now().to_rfc3339(),
+        )?;
+        drop(db);
+        let db = StateStore::open(&path)?;
+        assert_eq!(db.query_tool_logs("parent", 1, 10)?.total, 1);
+        assert!(db
+            .insert_tool_log("missing", "test", "", "", 0, 0.0, "now")
+            .is_err());
+        assert!(db
+            .append_output_line("missing", OutputStream::Stdout, "line")
+            .is_err());
+        assert!(db
+            .conn
+            .execute("DELETE FROM sessions WHERE id = ?1", ["parent"])
+            .is_err());
+        db.conn
+            .execute("DELETE FROM tool_log WHERE session_id = ?1", ["parent"])?;
+        db.conn
+            .execute("DELETE FROM sessions WHERE id = ?1", ["parent"])?;
+        assert!(db.get_session("parent")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_sqlite_values_reject_overflow_and_negative_rows() -> Result<()> {
+        let tempdir = TestDir::new("store-integer-boundaries")?;
+        let db = StateStore::open(&tempdir.path().join("state.db"))?;
+        db.insert_session(&build_session("bounded", SessionState::Pending))?;
+        let metrics = SessionMetrics {
+            tokens_used: u64::MAX,
+            ..SessionMetrics::default()
+        };
+        assert!(db.update_metrics("bounded", &metrics).is_err());
+        assert_eq!(db.get_session("bounded")?.unwrap().metrics.tokens_used, 0);
+        assert!(db
+            .insert_tool_log("bounded", "test", "", "", u64::MAX, 0.0, "now")
+            .is_err());
+        assert!(db.query_tool_logs("bounded", u64::MAX, 2).is_err());
+        db.conn.execute(
+            "UPDATE sessions SET tokens_used = -1 WHERE id = ?1",
+            ["bounded"],
+        )?;
+        assert!(
+            db.list_sessions().is_err(),
+            "negative database values must not wrap to u64"
+        );
         Ok(())
     }
 

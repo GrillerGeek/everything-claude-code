@@ -1,0 +1,48 @@
+name: ECC StateStore compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'ecc2/**'
+      - '.github/workflows/ecc-store.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ecc2/**'
+      - '.github/workflows/ecc-store.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Check ECC and test only synthetic StateStore fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal
+          cargo_bin="$(rustup which --toolchain 1.96.0 cargo)"
+          rustc_bin="$(rustup which --toolchain 1.96.0 rustc)"
+          rustdoc_bin="$(rustup which --toolchain 1.96.0 rustdoc)"
+          isolated="$RUNNER_TEMP/ecc-store"
+          mkdir -p "$isolated"/{home,tmp,cargo,target}
+          run_cargo() {
+            env -i \
+              PATH="$(dirname "$cargo_bin"):/usr/bin:/bin" \
+              HOME="$isolated/home" \
+              TMPDIR="$isolated/tmp" \
+              CARGO_HOME="$isolated/cargo" \
+              CARGO_TARGET_DIR="$isolated/target" \
+              RUSTC="$rustc_bin" RUSTDOC="$rustdoc_bin" \
+              "$cargo_bin" "$@"
+          }
+          run_cargo check --manifest-path ecc2/Cargo.toml --locked --bin ecc-tui
+          # Running the full suite would include daemon/session process fixtures.
+          run_cargo test --manifest-path ecc2/Cargo.toml --locked --bin ecc-tui \
+            session::store::tests:: -- --test-threads=1
