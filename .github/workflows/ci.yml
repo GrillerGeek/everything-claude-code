@@ -79,7 +79,8 @@ jobs:
         if: matrix.pm == 'pnpm'
         id: pnpm-cache-dir
         shell: bash
-        run: echo "dir=$(pnpm store path)" >> $GITHUB_OUTPUT
+        # This job intentionally tests pnpm although packageManager declares Yarn.
+        run: echo "dir=$(pnpm store path --pm-on-fail=warn)" >> $GITHUB_OUTPUT
 
       - name: Cache pnpm
         if: matrix.pm == 'pnpm'
@@ -130,7 +131,7 @@ jobs:
         run: |
           case "${{ matrix.pm }}" in
             npm) npm ci ;;
-            pnpm) pnpm install --no-frozen-lockfile ;;
+            pnpm) pnpm install --pm-on-fail=warn --no-frozen-lockfile ;;
             # Yarn Berry (v4+) removed --ignore-engines; engine checking is no longer a core feature
             yarn) yarn install ;;
             bun) bun install ;;
